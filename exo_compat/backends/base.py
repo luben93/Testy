@@ -147,6 +147,20 @@ class Backend(abc.ABC):
     # Synchronisation                                                      #
     # ------------------------------------------------------------------ #
 
+    @abc.abstractmethod
+    def repeat(self, x: Any, repeats: int, axis: int) -> Any:
+        """
+        Repeat tensor *repeats* times along *axis*.
+        Used to expand GQA key/value heads to match query head count.
+        """
+
+    @abc.abstractmethod
+    def causal_mask(self, seq_len: int, past_len: int, dtype: str = "float16") -> Any:
+        """
+        Return an additive causal mask of shape ``(1, 1, seq_len, seq_len+past_len)``.
+        Unmasked positions are 0.0; masked positions are -1e9.
+        """
+
     def synchronize(self) -> None:
         """
         Block until all queued kernels have finished.

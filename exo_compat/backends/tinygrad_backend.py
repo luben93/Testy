@@ -170,8 +170,22 @@ class TinyGradBackend(Backend):
         return x.permute(axes)
 
     def split(self, x: Any, n: int, axis: int) -> list[Any]:
-        size = x.shape[axis] // n
         return x.chunk(n, dim=axis)
+
+    def repeat(self, x: Any, repeats: int, axis: int) -> Any:
+        # Build repeat shape: 1 everywhere except axis → repeats
+        reps = [1] * len(x.shape)
+        reps[axis] = repeats
+        return x.repeat(reps)
+
+    def causal_mask(self, seq_len: int, past_len: int, dtype: str = "float16") -> Any:
+        import numpy as _np
+        total = past_len + seq_len
+        np_mask = _np.full((1, 1, seq_len, total), -1e9, dtype=_np.float32)
+        for i in range(seq_len):
+            np_mask[0, 0, i, :past_len + i + 1] = 0.0
+        np_dtype = _np.float16 if dtype == "float16" else _np.float32
+        return self.from_numpy(np_mask.astype(np_dtype))
 
     # ------------------------------------------------------------------ #
     # Model weights                                                        #

@@ -104,6 +104,7 @@ class ShardScheduler:
     async def forward(
         self,
         input_ids: np.ndarray,
+        past_len: int = 0,
         session: Optional[aiohttp.ClientSession] = None,
     ) -> np.ndarray:
         """
@@ -138,6 +139,7 @@ class ShardScheduler:
                             "Content-Type": "application/octet-stream",
                             "X-Layer-Start": str(assignment.layer_start),
                             "X-Layer-End": str(assignment.layer_end),
+                            "X-Past-Len": str(past_len),
                         },
                         timeout=aiohttp.ClientTimeout(total=120),
                     ) as resp:

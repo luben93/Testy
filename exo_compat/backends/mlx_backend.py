@@ -167,8 +167,29 @@ class MLXBackend(Backend):
 
     def split(self, x: Any, n: int, axis: int) -> list[Any]:
         mx = self._mx
-        size = x.shape[axis] // n
         return mx.split(x, n, axis=axis)
+
+    def repeat(self, x: Any, repeats: int, axis: int) -> Any:
+        return self._mx.repeat(x, repeats, axis=axis)
+
+    def causal_mask(self, seq_len: int, past_len: int, dtype: str = "float16") -> Any:
+        mx = self._mx
+        # Shape: (1, 1, seq_len, past_len + seq_len)
+        total = past_len + seq_len
+        mask = mx.full((seq_len, total), -1e9)
+        # Allow attending to past positions and causal future within current seq
+        for i in range(seq_len):
+            allowed = past_len + i + 1
+            # Zero out positions up to (and including) current position
+            indices = mx.arange(allowed)
+            # Use a where-based approach
+        # Simpler: create via numpy and convert
+        import numpy as _np
+        np_mask = _np.full((1, 1, seq_len, total), -1e9, dtype=_np.float32)
+        for i in range(seq_len):
+            np_mask[0, 0, i, :past_len + i + 1] = 0.0
+        return self.from_numpy(np_mask.astype(_np.float16 if dtype == "float16"
+                                              else _np.float32))
 
     # ------------------------------------------------------------------ #
     # Model weights                                                        #

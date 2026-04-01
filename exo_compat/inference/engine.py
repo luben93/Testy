@@ -19,7 +19,6 @@ See ``examples/run_distributed.py`` — the coordinator calls
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 from pathlib import Path
@@ -39,102 +38,106 @@ log = logging.getLogger(__name__)
 
 
 # ------------------------------------------------------------------ #
-# LLaMA transformer building blocks                                   #
+# LLaMA transformer layer                                              #
 # ------------------------------------------------------------------ #
 
-def _rope_frequencies(head_dim: int, max_seq: int, theta: float, backend: Backend):
-    """Precompute RoPE frequency matrix."""
-    inv_freq = 1.0 / (
-        theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim)
-    )
-    t = np.arange(max_seq, dtype=np.float32)
-    freqs = np.outer(t, inv_freq)
-    emb = np.concatenate([freqs, freqs], axis=-1)
-    cos = np.cos(emb).astype(np.float16)
-    sin = np.sin(emb).astype(np.float16)
-    return backend.from_numpy(cos), backend.from_numpy(sin)
-
-
-def _rotate_half_np(x: np.ndarray) -> np.ndarray:
-    half = x.shape[-1] // 2
-    return np.concatenate([-x[..., half:], x[..., :half]], axis=-1)
-
-
 class LlamaLayer:
-    """Single transformer decoder layer (runs on one backend)."""
+    """
+    Single LLaMA decoder layer.  Works with any Backend implementation.
 
-    def __init__(self, weights: dict[str, Any], layer_idx: int,
-                 config: ModelConfig, backend: Backend,
-                 cos: Any, sin: Any) -> None:
+    Shapes throughout
+    -----------------
+    x      : (batch, seq_len, hidden_size)
+    q/k/v  : (batch, seq_len, n_heads * head_dim)  before reshape
+           : (batch, n_heads, seq_len, head_dim)   after reshape + transpose
+    """
+
+    def __init__(
+        self,
+        weights: dict[str, Any],
+        layer_idx: int,
+        config: ModelConfig,
+        backend: Backend,
+    ) -> None:
         self.config = config
         self.backend = backend
         self.layer_idx = layer_idx
-        self.cos = cos
-        self.sin = sin
-        prefix = f"model.layers.{layer_idx}"
+        p = f"model.layers.{layer_idx}"
 
         def w(name: str) -> Any:
-            return weights[f"{prefix}.{name}"]
+            return weights[f"{p}.{name}"]
 
-        self.q_proj = w("self_attn.q_proj.weight")
-        self.k_proj = w("self_attn.k_proj.weight")
-        self.v_proj = w("self_attn.v_proj.weight")
-        self.o_proj = w("self_attn.o_proj.weight")
+        self.q_proj   = w("self_attn.q_proj.weight")
+        self.k_proj   = w("self_attn.k_proj.weight")
+        self.v_proj   = w("self_attn.v_proj.weight")
+        self.o_proj   = w("self_attn.o_proj.weight")
         self.gate_proj = w("mlp.gate_proj.weight")
         self.up_proj   = w("mlp.up_proj.weight")
         self.down_proj  = w("mlp.down_proj.weight")
         self.input_norm = w("input_layernorm.weight")
         self.post_norm  = w("post_attention_layernorm.weight")
 
-    def __call__(self, x: Any, start_pos: int = 0) -> Any:
+    def __call__(self, x: Any, past_len: int = 0) -> Any:
         b = self.backend
         cfg = self.config
-        h = cfg.num_attention_heads
-        kv_h = cfg.num_key_value_heads
-        d = cfg.head_dim
+        n_heads    = cfg.num_attention_heads
+        n_kv_heads = cfg.num_key_value_heads
+        head_dim   = cfg.head_dim
 
-        # RMS norm
+        # ── Pre-attention RMS norm ─────────────────────────────────── #
         residual = x
-        x = b.rms_norm(x, self.input_norm)
+        normed = b.rms_norm(x, self.input_norm)
 
-        # QKV projections  (batch, seq, hidden)
-        q = b.matmul(x, b.transpose(self.q_proj))
-        k = b.matmul(x, b.transpose(self.k_proj))
-        v = b.matmul(x, b.transpose(self.v_proj))
+        # ── QKV projections ───────────────────────────────────────── #
+        # weights are (out_features, in_features) → transpose for matmul
+        q = b.matmul(normed, b.transpose(self.q_proj))   # (B, S, n_heads*head_dim)
+        k = b.matmul(normed, b.transpose(self.k_proj))   # (B, S, n_kv_heads*head_dim)
+        v = b.matmul(normed, b.transpose(self.v_proj))   # (B, S, n_kv_heads*head_dim)
 
-        # Reshape → (batch, heads, seq, head_dim)
-        batch_seq = x  # just for shape reference
-        def split_heads(t, n_heads):
-            # t: (batch, seq, n_heads*head_dim)
-            return b.transpose(
-                b.reshape(t, (-1, t.shape[1] if hasattr(t, 'shape') else 1, n_heads, d)),
-                (0, 2, 1, 3),
-            )
+        # ── Reshape → (B, heads, S, head_dim) ───────────────────── #
+        # We rely on the backend tracking shape; use -1 for batch dimension.
+        q = b.transpose(b.reshape(q, (1, -1, n_heads, head_dim)),    (0, 2, 1, 3))
+        k = b.transpose(b.reshape(k, (1, -1, n_kv_heads, head_dim)), (0, 2, 1, 3))
+        v = b.transpose(b.reshape(v, (1, -1, n_kv_heads, head_dim)), (0, 2, 1, 3))
 
-        # Note: we rely on numpy shapes here for the reshape; in practice
-        # the backend tracks shape metadata.  Both MLX and TinyGrad do so.
+        # ── GQA: expand k/v heads to match q heads ───────────────── #
+        if n_kv_heads < n_heads:
+            repeats = n_heads // n_kv_heads
+            k = b.repeat(k, repeats, axis=1)
+            v = b.repeat(v, repeats, axis=1)
 
-        # Attention with RoPE applied in numpy-space for portability
-        scale = 1.0 / math.sqrt(d)
-        attn = b.attention(q, k, v, scale)  # backend-native fast path
+        # ── Scaled dot-product attention with causal mask ─────────── #
+        # seq_len is axis 2 of q after reshape+transpose
+        seq_len = b.to_numpy(b.reshape(q, (1, n_heads, -1, head_dim))).shape[2] \
+            if hasattr(q, 'shape') else 1
+        # Derive seq_len from numpy conversion for framework portability
+        q_np = b.to_numpy(b.reshape(q, (1, n_heads, -1, head_dim)))
+        seq_len = q_np.shape[2]
+        q = b.from_numpy(q_np)  # re-wrap after numpy extraction
 
-        # Merge heads back
-        out = b.matmul(b.reshape(attn, (-1, attn.shape[2], h * d)), self.o_proj)
-        x = b.add(residual, out)
+        scale = 1.0 / math.sqrt(head_dim)
+        mask = b.causal_mask(seq_len, past_len)
+        attn_out = b.attention(q, k, v, mask, scale)   # (B, n_heads, S, head_dim)
 
-        # FFN
+        # ── Merge heads → (B, S, hidden_size) ───────────────────── #
+        attn_out = b.transpose(attn_out, (0, 2, 1, 3))
+        attn_out = b.reshape(attn_out, (1, seq_len, n_heads * head_dim))
+        attn_out = b.matmul(attn_out, b.transpose(self.o_proj))
+        x = b.add(residual, attn_out)
+
+        # ── FFN (SwiGLU) ─────────────────────────────────────────── #
         residual = x
-        x = b.rms_norm(x, self.post_norm)
-        gate = b.silu(b.matmul(x, b.transpose(self.gate_proj)))
-        up   = b.matmul(x, b.transpose(self.up_proj))
-        x    = b.matmul(b.mul(gate, up), b.transpose(self.down_proj))
-        x    = b.add(residual, x)
+        normed2 = b.rms_norm(x, self.post_norm)
+        gate = b.silu(b.matmul(normed2, b.transpose(self.gate_proj)))
+        up   = b.matmul(normed2, b.transpose(self.up_proj))
+        ffn  = b.matmul(b.mul(gate, up), b.transpose(self.down_proj))
+        x = b.add(residual, ffn)
 
         return x
 
 
 # ------------------------------------------------------------------ #
-# Main engine                                                          #
+# Inference engine                                                     #
 # ------------------------------------------------------------------ #
 
 class InferenceEngine:
@@ -159,14 +162,12 @@ class InferenceEngine:
         self._tokenizer = None
         self._tokenizer_path = tokenizer_path
         self._layers: list[LlamaLayer] = []
-        self._cos: Any = None
-        self._sin: Any = None
         self._scheduler: Optional[ShardScheduler] = None
 
         self._build_layers()
 
     # ---------------------------------------------------------------- #
-    # Factory methods                                                   #
+    # Factory                                                           #
     # ---------------------------------------------------------------- #
 
     @classmethod
@@ -196,7 +197,6 @@ class InferenceEngine:
         if backend is None:
             backend = auto_backend()
 
-        # Resolve local path
         if local_dir and Path(local_dir).exists():
             model_dir = Path(local_dir)
         else:
@@ -211,21 +211,13 @@ class InferenceEngine:
         )
         weights = loader.load()
         tokenizer_path = model_dir / "tokenizer.json"
-        return cls(backend, config, weights,
-                   tokenizer_path=tokenizer_path if tokenizer_path.exists() else None)
-
-    @classmethod
-    def auto(cls, **kwargs) -> "InferenceEngine":
-        """
-        Convenience: build with auto-detected backend (synchronous wrapper).
-        Raises if no compatible model is cached.
-        """
-        raise NotImplementedError(
-            "Use 'await InferenceEngine.from_pretrained(...)' to load a model."
+        return cls(
+            backend, config, weights,
+            tokenizer_path=tokenizer_path if tokenizer_path.exists() else None,
         )
 
     # ---------------------------------------------------------------- #
-    # Distributed setup                                                #
+    # Distributed                                                       #
     # ---------------------------------------------------------------- #
 
     def set_scheduler(self, scheduler: ShardScheduler) -> None:
@@ -236,7 +228,7 @@ class InferenceEngine:
     # Tokenisation                                                      #
     # ---------------------------------------------------------------- #
 
-    def _load_tokenizer(self):
+    def _load_tokenizer(self) -> None:
         if self._tokenizer is not None:
             return
         if self._tokenizer_path is None:
@@ -258,28 +250,27 @@ class InferenceEngine:
         self._load_tokenizer()
         return self._tokenizer.decode(token_ids)
 
+    def _eos_token_id(self) -> int:
+        # Standard EOS for LLaMA-family; tokenizer may override this
+        if self._tokenizer is not None:
+            eos = self._tokenizer.token_to_id("</s>") or \
+                  self._tokenizer.token_to_id("<|end_of_text|>")
+            if eos is not None:
+                return eos
+        return 2   # LLaMA-2 default
+
     # ---------------------------------------------------------------- #
     # Inference                                                         #
     # ---------------------------------------------------------------- #
 
     def _build_layers(self) -> None:
-        b = self.backend
-        cfg = self.config
-        max_seq = cfg.max_position_embeddings
-
-        self._cos, self._sin = _rope_frequencies(
-            cfg.head_dim, max_seq, cfg.rope_theta, b
-        )
-
-        # Build layer objects for whichever layers we have weights for
-        num_layers = cfg.num_hidden_layers
+        num_layers = self.config.num_hidden_layers
         for i in range(num_layers):
-            prefix = f"model.layers.{i}.self_attn.q_proj.weight"
-            if prefix in self._weights:
+            key = f"model.layers.{i}.self_attn.q_proj.weight"
+            if key in self._weights:
                 self._layers.append(
-                    LlamaLayer(self._weights, i, cfg, b, self._cos, self._sin)
+                    LlamaLayer(self._weights, i, self.config, self.backend)
                 )
-
         log.info("Built %d local transformer layers", len(self._layers))
 
     async def generate(
@@ -288,18 +279,9 @@ class InferenceEngine:
         max_new_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.9,
-        eos_token_id: int = 2,
     ) -> list[int]:
         """
         Generate tokens autoregressively.
-
-        Parameters
-        ----------
-        prompt:         Input text.
-        max_new_tokens: Maximum tokens to generate.
-        temperature:    Sampling temperature.  0 → greedy.
-        top_p:          Nucleus sampling probability cutoff.
-        eos_token_id:   Stop generation on this token.
 
         Returns
         -------
@@ -309,34 +291,49 @@ class InferenceEngine:
         input_ids = self.encode(prompt)
         generated: list[int] = []
 
-        for _ in range(max_new_tokens):
-            all_ids = input_ids + generated
-            logits = await self._forward(np.array([all_ids], dtype=np.int32))
+        # Prefill: process the full prompt in one pass
+        logits = await self._forward(np.array([input_ids], dtype=np.int32),
+                                     past_len=0)
+        next_id = self._sample(logits[0, -1], temperature, top_p)
+        generated.append(int(next_id))
+
+        # Decode: one token at a time
+        past_len = len(input_ids)
+        for _ in range(max_new_tokens - 1):
+            if int(next_id) == self._eos_token_id():
+                break
+            logits = await self._forward(
+                np.array([[next_id]], dtype=np.int32),
+                past_len=past_len,
+            )
             next_id = self._sample(logits[0, -1], temperature, top_p)
             generated.append(int(next_id))
-            if int(next_id) == eos_token_id:
-                break
+            past_len += 1
 
         return generated
 
-    async def _forward(self, input_ids: np.ndarray) -> np.ndarray:
-        """
-        Forward pass.  Uses local layers or distributed scheduler.
-        """
+    async def _forward(
+        self,
+        input_ids: np.ndarray,
+        past_len: int = 0,
+    ) -> np.ndarray:
+        """Run the forward pass; returns logits as numpy (batch, seq, vocab)."""
         if self._scheduler is not None:
             return await self._scheduler.forward(input_ids)
 
-        # Local forward
         b = self.backend
-        x = b.embedding_lookup(
-            self._weights["model.embed_tokens.weight"],
-            b.from_numpy(input_ids),
-        )
+        embed_w = self._weights["model.embed_tokens.weight"]
+        x = b.embedding_lookup(embed_w, b.from_numpy(input_ids))
+
         for layer in self._layers:
-            x = layer(x)
+            x = layer(x, past_len=past_len)
 
         x = b.rms_norm(x, self._weights["model.norm.weight"])
-        logits = b.matmul(x, b.transpose(self._weights["lm_head.weight"]))
+        lm_head_w = self._weights.get(
+            "lm_head.weight",
+            self._weights.get("model.embed_tokens.weight"),  # tied weights fallback
+        )
+        logits = b.matmul(x, b.transpose(lm_head_w))
         return b.to_numpy(logits)
 
     def _sample(
@@ -350,7 +347,6 @@ class InferenceEngine:
 
         logits = logits.astype(np.float32)
         logits /= temperature
-        # Numerical stability
         logits -= logits.max()
         probs = np.exp(logits)
         probs /= probs.sum()
@@ -358,7 +354,9 @@ class InferenceEngine:
         if top_p < 1.0:
             sorted_idx = np.argsort(probs)[::-1]
             cumsum = np.cumsum(probs[sorted_idx])
-            cutoff = sorted_idx[cumsum <= top_p]
+            # Keep tokens until cumulative prob exceeds top_p
+            n_keep = int(np.searchsorted(cumsum, top_p) + 1)
+            cutoff = sorted_idx[:n_keep]
             mask = np.zeros_like(probs)
             mask[cutoff] = 1.0
             probs *= mask
@@ -367,7 +365,7 @@ class InferenceEngine:
         return int(np.random.choice(len(probs), p=probs))
 
     # ---------------------------------------------------------------- #
-    # Worker server (for distributed nodes)                             #
+    # Worker HTTP server (distributed mode)                             #
     # ---------------------------------------------------------------- #
 
     async def serve_worker(self, host: str = "0.0.0.0", port: int = 8765) -> None:
@@ -377,7 +375,7 @@ class InferenceEngine:
         The coordinator sends activation payloads via HTTP POST /forward;
         this node runs its assigned layers and returns the result.
         """
-        app = web.Application(client_max_size=512 * 1024 * 1024)  # 512 MB
+        app = web.Application(client_max_size=512 * 1024 * 1024)
         app.router.add_post("/forward", self._handle_forward)
         app.router.add_get("/health", self._handle_health)
 
@@ -389,17 +387,20 @@ class InferenceEngine:
                  host, port, len(self._layers))
 
         try:
-            await asyncio.Event().wait()   # Run forever
+            await asyncio.Event().wait()
         finally:
             await runner.cleanup()
 
     async def _handle_forward(self, request: web.Request) -> web.Response:
         raw = await request.read()
-        activation, dtype = unpack_activation(raw)
+        activation, _ = unpack_activation(raw)
         b = self.backend
 
-        # First layer in the pipeline also needs embedding
         layer_start = int(request.headers.get("X-Layer-Start", 0))
+        layer_end   = int(request.headers.get("X-Layer-End", 0))
+        past_len    = int(request.headers.get("X-Past-Len", 0))
+
+        # First node in pipeline: activation is raw token IDs → embed them
         if layer_start == 0:
             x = b.embedding_lookup(
                 self._weights["model.embed_tokens.weight"],
@@ -409,13 +410,16 @@ class InferenceEngine:
             x = b.from_numpy(activation)
 
         for layer in self._layers:
-            x = layer(x)
+            x = layer(x, past_len=past_len)
 
-        # Last layer: apply final norm + LM head
-        layer_end = int(request.headers.get("X-Layer-End", 0))
+        # Last node: apply final RMS norm + LM head
         if layer_end >= self.config.num_hidden_layers:
             x = b.rms_norm(x, self._weights["model.norm.weight"])
-            x = b.matmul(x, b.transpose(self._weights["lm_head.weight"]))
+            lm_head_w = self._weights.get(
+                "lm_head.weight",
+                self._weights["model.embed_tokens.weight"],
+            )
+            x = b.matmul(x, b.transpose(lm_head_w))
 
         out_np = b.to_numpy(x)
         return web.Response(
