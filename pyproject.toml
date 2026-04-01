@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "exo-compat"
+version = "0.1.0"
+description = "MLX / TinyGrad compatibility layer for exo distributed LLM inference"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+dependencies = [
+    "numpy>=1.24",
+    "aiohttp>=3.9",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.20",
+    "tqdm>=4.66",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.16"]
+tinygrad = ["tinygrad>=0.9"]
+cuda = ["tinygrad>=0.9"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "black", "ruff"]
+all = ["mlx>=0.16", "tinygrad>=0.9"]
+
+[project.scripts]
+exo-compat = "exo_compat.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["exo_compat*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
